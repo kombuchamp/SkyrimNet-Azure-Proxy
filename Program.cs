@@ -1,15 +1,32 @@
-using System.Net;
-using System.Net.Http.Headers;
-using System.Text;
-using System.Text.Json;
-using System.Text.Json.Nodes;
+// SkyrimNet-Azure-Proxy
+// Translates OpenRouter-compatible chat completion requests (sent by the SkyrimNet mod)
+// into Azure OpenAI format, then streams the response back to the caller unchanged.
+//
+// Configuration: set ProxySettings:AzureOpenAiEndpoint in appsettings.json,
+// or create appsettings.Local.json for local debugging.
 
-Console.WriteLine("Starting Azure OpenAI proxy...");
+using System.Net;
+using SkyrimNet_Azure_Proxy;
 
 var builder = WebApplication.CreateBuilder(args);
 
-builder.WebHost.UseUrls("http://127.0.0.1:5057");
+// appsettings.Local.json for local development
+builder.Configuration.AddJsonFile("appsettings.Local.json", optional: true, reloadOnChange: false);
 
+// Bind and validate proxy config early so misconfiguration is caught at startup
+var proxySettings = builder.Configuration
+    .GetSection("ProxySettings")
+    .Get<ProxySettings>() ?? new ProxySettings();
+
+if (string.IsNullOrWhiteSpace(proxySettings.AzureOpenAiEndpoint) ||
+    proxySettings.AzureOpenAiEndpoint.Contains("YOUR-RESOURCE"))
+    throw new InvalidOperationException(
+        "ProxySettings:AzureOpenAiEndpoint is not configured. " +
+        "Set it in appsettings.json before running.");
+
+builder.Services.Configure<ProxySettings>(builder.Configuration.GetSection("ProxySettings"));
+
+// Named HTTP client with decompression support for outbound calls to Azure OpenAI
 builder.Services.AddHttpClient("azure")
     .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
     {
@@ -17,178 +34,21 @@ builder.Services.AddHttpClient("azure")
         AllowAutoRedirect = false
     });
 
+builder.Services.AddSingleton<ProxyHandler>();
+
+builder.WebHost.UseUrls(proxySettings.ListenUrl);
+
 var app = builder.Build();
 
-var azureEndpoint = Environment.GetEnvironmentVariable("AZURE_OPENAI_ENDPOINT");
+var logger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("SkyrimNet-Azure-Proxy");
+logger.LogInformation("Proxy starting — listening on {ListenUrl}", proxySettings.ListenUrl);
+logger.LogInformation("Forwarding to: {Endpoint}", proxySettings.AzureOpenAiEndpoint);
 
-if (string.IsNullOrWhiteSpace(azureEndpoint))
-{
-    throw new InvalidOperationException("Missing required environment variable: AZURE_OPENAI_ENDPOINT");
-}
-
-app.MapPost("/v1/chat/completions", ProxyChatCompletions);
+// Main proxy route — accepts chat completions from SkyrimNet
+app.MapPost("/v1/chat/completions", (HttpContext ctx, ProxyHandler handler) =>
+    handler.ProxyChatCompletions(ctx));
 
 // Health check
 app.MapGet("/", () => Results.Text("Azure chat proxy is running."));
 
 app.Run();
-
-async Task ProxyChatCompletions(HttpContext context, IHttpClientFactory httpClientFactory)
-{
-    JsonNode? inputJson;
-    try
-    {
-        inputJson = await JsonNode.ParseAsync(context.Request.Body);
-    }
-    catch (Exception ex)
-    {
-        context.Response.StatusCode = 400;
-        await context.Response.WriteAsJsonAsync(new
-        {
-            error = new
-            {
-                message = "[Azure-Proxy] Invalid JSON in request body.",
-                details = ex.Message
-            }
-        });
-        return;
-    }
-
-    if (inputJson is not JsonObject root)
-    {
-        context.Response.StatusCode = 400;
-        await context.Response.WriteAsJsonAsync(new
-        {
-            error = new
-            {
-                message = "[Azure-Proxy] JSON body must be an object."
-            }
-        });
-        return;
-    }
-
-    Console.WriteLine($"Received request: {root.ToJsonString(new JsonSerializerOptions { WriteIndented = true })}");
-    
-    // Remove parameters unknown to Azure OpenAI that SkyrimNet sends
-    RemoveIfPresent(root, "cache");
-    RemoveIfPresent(root, "route");
-    RemoveIfPresent(root, "reasoning");
-    RemoveIfPresent(root, "top_k");
-    RemoveIfPresent(root, "provider");
-
-    // Azure OpenAI uses "max_completion_tokens" instead of "max_tokens" 
-    if (root.ContainsKey("max_tokens"))
-    {
-        var maxTokens = root["max_tokens"];
-        root.Remove("max_tokens");
-        root["max_completion_tokens"] = maxTokens;
-    }
-
-    var outboundJson = root.ToJsonString(new JsonSerializerOptions
-    {
-        WriteIndented = false
-    });
-
-    using var requestMessage = new HttpRequestMessage(HttpMethod.Post, azureEndpoint);
-    requestMessage.Content = new StringContent(outboundJson, Encoding.UTF8, "application/json");
-
-    bool wantsStreaming = IsStreamRequested(root);
-
-    var incomingAuth = context.Request.Headers.Authorization.FirstOrDefault();
-    if (string.IsNullOrEmpty(incomingAuth) || !incomingAuth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
-    {
-        context.Response.StatusCode = 401;
-        await context.Response.WriteAsJsonAsync(new
-        {
-            error = new
-            {
-                message = "[Azure-Proxy] Missing or invalid Authorization header. Expected: Bearer <api-key>"
-            }
-        });
-        return;
-    }
-
-    var apiKey = incomingAuth["Bearer ".Length..];
-    requestMessage.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-
-    var client = httpClientFactory.CreateClient("azure");
-
-    HttpResponseMessage azureResponse;
-    try
-    {
-        azureResponse = await client.SendAsync(
-            requestMessage,
-            wantsStreaming ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead,
-            context.RequestAborted);
-    }
-    catch (Exception ex)
-    {
-        context.Response.StatusCode = 502;
-        await context.Response.WriteAsJsonAsync(new
-        {
-            error = new
-            {
-                message = "[Azure-Proxy] Failed to reach Azure OpenAI.",
-                details = ex.Message,
-                endpoint = azureEndpoint
-            }
-        });
-        return;
-    }
-
-    context.Response.StatusCode = (int)azureResponse.StatusCode;
-
-    foreach (var header in azureResponse.Headers)
-    {
-        if (ShouldForwardHeader(header.Key))
-            context.Response.Headers[header.Key] = header.Value.ToArray();
-    }
-
-    foreach (var header in azureResponse.Content.Headers)
-    {
-        if (ShouldForwardHeader(header.Key))
-            context.Response.Headers[header.Key] = header.Value.ToArray();
-    }
-
-    context.Response.Headers.Remove("transfer-encoding");
-
-    if (wantsStreaming)
-    {
-        await using var responseStream = await azureResponse.Content.ReadAsStreamAsync(context.RequestAborted);
-        await responseStream.CopyToAsync(context.Response.Body, context.RequestAborted);
-        await context.Response.Body.FlushAsync(context.RequestAborted);
-        return;
-    }
-
-    var body = await azureResponse.Content.ReadAsByteArrayAsync(context.RequestAborted);
-    await context.Response.Body.WriteAsync(body, context.RequestAborted);
-}
-
-static bool IsStreamRequested(JsonObject root)
-{
-    if (!root.TryGetPropertyValue("stream", out var streamNode) || streamNode is null)
-        return false;
-
-    try
-    {
-        return streamNode.GetValue<bool>();
-    }
-    catch
-    {
-        return false;
-    }
-}
-
-static void RemoveIfPresent(JsonObject obj, string propertyName)
-{
-    if (obj.ContainsKey(propertyName))
-        obj.Remove(propertyName);
-}
-
-static bool ShouldForwardHeader(string headerName)
-{
-    return !headerName.Equals("transfer-encoding", StringComparison.OrdinalIgnoreCase) &&
-           !headerName.Equals("content-length", StringComparison.OrdinalIgnoreCase) &&
-           !headerName.Equals("connection", StringComparison.OrdinalIgnoreCase) &&
-           !headerName.Equals("host", StringComparison.OrdinalIgnoreCase);
-}

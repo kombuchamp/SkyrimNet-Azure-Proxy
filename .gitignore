@@ -56,5 +56,8 @@ desktop.ini
 .env.*
 !.env.example
 
+# Local settings override — put your real endpoint here
+appsettings.Local.json
+
 # ASP.NET local secrets
 secrets.json
