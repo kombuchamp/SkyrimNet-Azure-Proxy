@@ -61,3 +61,5 @@ appsettings.Local.json
 
 # ASP.NET local secrets
 secrets.json
+
+.local
